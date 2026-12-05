@@ -626,27 +626,28 @@ fn fill_props(
         .collect()
 }
 
-#[cfg(all(test, feature = "complex-scripts"))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
-    /// The text of each line when `text` is laid out `width` px wide in Noto Sans Thai at 20px.
-    fn thai_lines(text: &str, width: f32) -> Vec<String> {
+    /// Lays out `text` in the font file `font` at 20px, `width` px wide.
+    pub(super) fn lay_out(font: &str, text: &str, width: f32, align: Align) -> TextLayout {
         let mut fonts = Fonts::new();
-        let data = std::fs::read("fonts/noto-sans-thai-v25-thai-regular.ttf").unwrap();
-        fonts.add("thai", data).unwrap();
+        fonts
+            .add("f", std::fs::read(format!("fonts/{font}")).unwrap())
+            .unwrap();
         let mut font_cx = FontContext {
             collection: fonts.collection.clone(),
             source_cache: SourceCache::default(),
         };
         let run = Run {
             text: text.into(),
-            family: fonts.family("thai").unwrap().to_string(),
+            family: fonts.family("f").unwrap().to_string(),
             size: 20.0,
             color: [0, 0, 0, 255],
             line_height: 1.25,
         };
-        let layout = TextLayout::new(
+        TextLayout::new(
             &mut font_cx,
             &mut LayoutContext::new(),
             &[run],
@@ -654,6 +655,111 @@ mod tests {
             1.0,
             width,
             Wrap::Word,
+            align,
+        )
+    }
+
+    /// For each line: its text, whether its runs are right-to-left, and the x range its glyph
+    /// runs cover (including justification space).
+    fn lines(layout: &TextLayout, text: &str) -> Vec<(String, bool, f32, f32)> {
+        layout
+            .layout
+            .lines()
+            .map(|line| {
+                let (mut x0, mut x1, mut rtl) = (f32::MAX, f32::MIN, false);
+                for item in line.items() {
+                    if let PositionedLayoutItem::GlyphRun(run) = item {
+                        x0 = x0.min(run.offset());
+                        x1 = x1.max(run.offset() + run.advance());
+                        rtl |= run.run().is_rtl();
+                    }
+                }
+                (text[line.text_range()].to_string(), rtl, x0, x1)
+            })
+            .collect()
+    }
+
+    const ARABIC: &str = "مرحبا بالعالم هذا نص عربي طويل يجب أن ينقسم إلى عدة أسطر داخل المربع";
+    const ARABIC_FONT: &str = "noto-sans-arabic-v28-arabic-regular.ttf";
+    const THAI_FONT: &str = "noto-sans-thai-v25-thai-regular.ttf";
+
+    #[test]
+    fn arabic_wraps_right_to_left() {
+        let layout = lay_out(ARABIC_FONT, ARABIC, 150.0, Align::Right);
+        let lines = lines(&layout, ARABIC);
+        assert!(lines.len() >= 3, "{lines:#?}");
+        // Lines keep the text in logical order and every run is right-to-left
+        let joined: String = lines.iter().map(|l| l.0.as_str()).collect();
+        assert_eq!(joined, ARABIC);
+        for (text, rtl, _, x1) in &lines {
+            assert!(rtl, "{text:?} is not right-to-left");
+            assert!(
+                (x1 - 150.0).abs() < 0.5,
+                "{text:?} ends at {x1}, not the right edge"
+            );
+        }
+        assert!(layout.width <= 150.0, "width {}", layout.width);
+    }
+
+    #[test]
+    fn arabic_justify_fills_lines_and_starts_last_line_on_the_right() {
+        let layout = lay_out(ARABIC_FONT, ARABIC, 150.0, Align::Justify);
+        let lines = lines(&layout, ARABIC);
+        let (last, full) = lines.split_last().unwrap();
+        for (text, _, x0, x1) in full {
+            // A trailing space hangs past the left edge, so x0 can be negative
+            assert!(
+                *x0 <= 0.5 && (x1 - 150.0).abs() < 0.5,
+                "{text:?}: {x0}..{x1}"
+            );
+        }
+        assert!(
+            last.2 > 1.0 && (last.3 - 150.0).abs() < 0.5,
+            "last line {last:?}"
+        );
+    }
+
+    #[test]
+    fn thai_justify_stretches_only_lines_with_spaces() {
+        // Thai uses spaces between phrases, not words: justify can only widen those spaces
+        let text = "วันนี้อากาศดีมาก เราจะไปเที่ยวทะเลกัน ที่จังหวัดชลบุรี กับเพื่อนๆ หลายคน";
+        let layout = lay_out(THAI_FONT, text, 150.0, Align::Justify);
+        let lines = lines(&layout, text);
+        assert!(lines.len() >= 3, "{lines:#?}");
+        let (_, full) = lines.split_last().unwrap();
+        let mut stretched = 0;
+        for (line, _, x0, x1) in full {
+            assert!(x0.abs() < 0.5, "{line:?} starts at {x0}");
+            if line.trim_end().contains(' ') {
+                // The trailing space hangs past the right edge, so the run can end after 150
+                assert!(*x1 >= 149.5, "{line:?} not stretched: ends at {x1}");
+                stretched += 1;
+            } else {
+                assert!(*x1 <= 150.5, "{line:?} ends at {x1}");
+            }
+        }
+        assert!(stretched > 0, "no line was stretched: {lines:#?}");
+
+        // Without spaces nothing can be stretched: lines stay left-aligned inside the box
+        let text: String = text.split(' ').collect();
+        let layout = lay_out(THAI_FONT, &text, 150.0, Align::Justify);
+        for (line, _, x0, x1) in self::lines(&layout, &text) {
+            assert!(x0.abs() < 0.5 && x1 <= 150.5, "{line:?}: {x0}..{x1}");
+        }
+    }
+}
+
+#[cfg(all(test, feature = "complex-scripts"))]
+mod thai_tests {
+    use super::tests::lay_out;
+    use crate::Align;
+
+    /// The text of each line when `text` is laid out `width` px wide in Noto Sans Thai at 20px.
+    fn thai_lines(text: &str, width: f32) -> Vec<String> {
+        let layout = lay_out(
+            "noto-sans-thai-v25-thai-regular.ttf",
+            text,
+            width,
             Align::Left,
         );
         layout
