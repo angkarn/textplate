@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.2.0
 
 ### Changed
 - Text layout uses [Parley](https://github.com/linebender/parley) instead of cosmic-text; glyphs

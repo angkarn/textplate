@@ -16,7 +16,7 @@ correctly in the same line, and Thai, Lao, Khmer, Myanmar and CJK text wraps bet
 
 ```toml
 [dependencies]
-textplate = { git = "https://github.com/angkarn/textplate", tag = "v0.1.0" }
+textplate = { git = "https://github.com/angkarn/textplate", tag = "v0.2.0" }
 ```
 
 ## Usage
