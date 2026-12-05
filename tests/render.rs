@@ -20,6 +20,12 @@ fn fonts() -> Fonts {
         )
         .unwrap();
     fonts
+        .add(
+            "arabic",
+            std::fs::read("fonts/noto-sans-arabic-v28-arabic-regular.ttf").unwrap(),
+        )
+        .unwrap();
+    fonts
 }
 
 fn render(
@@ -290,5 +296,32 @@ fn wrap_modes() {
         );
         let (_, y0, x1, y1) = ink_bounds(&img).unwrap();
         assert!(x1 < 131 && y1 - y0 > 30, "{wrap}: {:?}", (x1, y1 - y0));
+    }
+}
+
+#[test]
+fn arabic_paragraph_stays_inside_its_box() {
+    // Right-to-left lines hang their trailing space past the left edge: no ink may follow it
+    for align in ["left", "right", "center", "justify"] {
+        let src = format!(
+            r#"[{{ type: "text", x: 20, y: 10, width: 150, height: 200, size: 20, align: "{align}",
+                text: "مرحبا بالعالم هذا نص عربي طويل يجب أن ينقسم إلى عدة أسطر داخل المربع" }}]"#
+        );
+        let (img, report) = render(&src, (200, 220), &HashMap::new());
+        assert!(
+            report.overflows.is_empty(),
+            "{align}: {:?}",
+            report.overflows
+        );
+        let (x0, y0, x1, y1) = ink_bounds(&img).unwrap();
+        // A glyph set flush with the edge can anti-alias 1px past it (same as with cosmic-text);
+        // a hanging space drawn as ink would start about 5px out
+        assert!(x0 >= 19 && x1 < 172, "{align}: ink x {x0}..{x1}");
+        assert!(y1 - y0 > 60, "{align}: several lines");
+        match align {
+            "left" => assert!(x0 < 24, "left edge {x0}"),
+            "right" | "justify" => assert!(x1 > 166, "{align}: right edge {x1}"),
+            _ => {}
+        }
     }
 }
