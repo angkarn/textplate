@@ -2,23 +2,27 @@
 name = "textplate"
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.89"
+rust-version = "1.96"
 description = "Render data-driven templates of rich, multilingual text onto images"
 repository = "https://github.com/angkarn/textplate"
 keywords = ["text", "template", "image", "font", "render"]
 categories = ["graphics", "multimedia::images", "text-processing"]
 
 [features]
-default = ["decode"]
+default = ["decode", "complex-scripts"]
 # Decode encoded images (png, jpeg, webp, gif, bmp) with `Assets::insert_encoded`
 decode = ["image/png", "image/jpeg", "image/webp", "image/gif", "image/bmp"]
+# Dictionary-based line breaking for Thai, Lao, Khmer, Myanmar and CJK (adds about 3 MB).
+# Without it, such text only breaks at spaces, or between glyphs when a word does not fit.
+complex-scripts = ["parley/complex-scripts"]
 
 [dependencies]
-cosmic-text = { version = "0.19", default-features = false, features = ["std", "swash"] }
 image = { version = "0.25", default-features = false }
 json5 = "1"
+parley = { version = "0.14", default-features = false, features = ["std"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+swash = "0.2.10"
 thiserror = "2"
 thread_local = "1.1"
 

@@ -3,7 +3,7 @@
   { type: "box", fill: "#e9e0d4" },
 
   // Title with mixed fonts and colors
-  { type: "text", y: "3%", height: "10%", align: "center", valign: "middle", spans: [
+  { type: "text", y: "2%", height: "13%", align: "center", valign: "middle", spans: [
       { text: "🌈 ", size: "6vw" },
       { text: "Hello ", font: "display", size: "8vw", color: "#c63658" },
       { text: "{{code}}", font: "barcode", size: "8vw" },
