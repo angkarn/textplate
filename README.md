@@ -3,9 +3,10 @@
 Render data-driven templates of rich, multilingual text onto images.
 
 Describe a layout once in JSON5 — boxes, text, images — put `{{placeholders}}` in it, and render
-it for every row of your data. Text shaping and font fallback come from
-[cosmic-text](https://github.com/pop-os/cosmic-text) (HarfRust + skrifa + swash), so Thai, Arabic,
-Devanagari, CJK and color emoji render correctly in the same line.
+it for every row of your data. Text layout, shaping and font fallback come from
+[Parley](https://github.com/linebender/parley) (HarfRust + ICU4X) and glyphs are drawn with
+[swash](https://github.com/dfrg/swash), so Thai, Arabic, Devanagari, CJK and color emoji render
+correctly in the same line, and Thai, Lao, Khmer, Myanmar and CJK text wraps between words.
 
 ![output](output.png)
 
@@ -125,6 +126,9 @@ as-is: quotes or `{{` inside a value never break the template.
 ## Features
 
 - `decode` (default): `Assets::insert_encoded` for png, jpeg, webp, gif and bmp.
+- `complex-scripts` (default): dictionary-based line breaking for Thai, Lao, Khmer, Myanmar and
+  CJK, which have no spaces between words. It adds about 3 MB to the binary. Without it, such text
+  breaks only at spaces, or between glyphs when a word does not fit on a line.
 
 Builds for `wasm32-unknown-unknown` and `wasm32-wasip1`.
 

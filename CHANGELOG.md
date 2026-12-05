@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+- Text layout uses [Parley](https://github.com/linebender/parley) instead of cosmic-text; glyphs
+  are still drawn with swash. Output looks the same, with these differences:
+  - Thai, Lao, Khmer, Myanmar and CJK text wraps between words (dictionary-based, the new
+    default `complex-scripts` feature) instead of between arbitrary glyphs.
+  - A line that mixes fonts or sizes is as tall as all of its spans placed on one baseline (as in
+    CSS), so such a line can be taller than before and report an overflow in a box it used to fit.
+- The minimum supported Rust version is 1.96 (was 1.89).
+- `ttf-parser` and `fontdb` are no longer dependencies (`ttf-parser` is unmaintained,
+  RUSTSEC-2026-0192).
+
 ## v0.1.0
 
 First release as **textplate**, a rewrite of rust-text-draw with a new API and template format.

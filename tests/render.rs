@@ -254,3 +254,41 @@ fn renderer_is_shareable_across_threads() {
     });
     assert!(sequential == parallel, "same output on every thread");
 }
+
+#[test]
+fn thai_wraps_inside_its_box() {
+    // Thai has no spaces between words: it must still wrap instead of overflowing
+    let src = r#"[{ type: "text", x: 10, y: 10, width: 150, height: 200, size: 20,
+        text: "วันนี้อากาศดีมากเราจะไปเที่ยวทะเลกันที่จังหวัดชลบุรี" }]"#;
+    let (img, report) = render(src, (200, 220), &HashMap::new());
+    assert!(report.overflows.is_empty(), "{:?}", report.overflows);
+    let (x0, y0, x1, y1) = ink_bounds(&img).unwrap();
+    assert!(x0 >= 10 && x1 < 161, "ink {:?}", (x0, y0, x1, y1));
+    assert!(y1 - y0 > 40, "more than one line");
+}
+
+#[test]
+fn wrap_modes() {
+    let src = |wrap: &str| {
+        format!(
+            r#"[{{ type: "text", x: 10, y: 10, width: 120, height: 200, size: 20, wrap: "{wrap}",
+                text: "Supercalifragilistic words" }}]"#
+        )
+    };
+    // none: one line, wider than the box
+    let (img, report) = render(&src("none"), (400, 220), &HashMap::new());
+    assert_eq!(report.overflows.len(), 1);
+    let (_, y0, x1, y1) = ink_bounds(&img).unwrap();
+    assert!(x1 > 130 && y1 - y0 < 30, "one line {:?}", (x1, y1 - y0));
+    // word and glyph: wrapped inside the box
+    for wrap in ["word", "glyph"] {
+        let (img, report) = render(&src(wrap), (400, 220), &HashMap::new());
+        assert!(
+            report.overflows.is_empty(),
+            "{wrap}: {:?}",
+            report.overflows
+        );
+        let (_, y0, x1, y1) = ink_bounds(&img).unwrap();
+        assert!(x1 < 131 && y1 - y0 > 30, "{wrap}: {:?}", (x1, y1 - y0));
+    }
+}

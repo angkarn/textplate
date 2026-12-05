@@ -1,8 +1,17 @@
 use std::{borrow::Cow, cell::RefCell, collections::HashMap, sync::Arc};
 
-use cosmic_text::{Attrs, Buffer, Family, FontSystem, Metrics, Shaping, SwashCache};
 use image::{imageops, RgbaImage};
+use parley::{
+    fontique::SourceCache, Alignment, AlignmentOptions, FontContext, FontFamily, FontFamilyName,
+    Layout, LayoutContext, LineHeight, OverflowWrap, PositionedLayoutItem, StyleProperty,
+    TextWrapMode, WordBreak,
+};
 use serde_json::{Map, Value};
+use swash::{
+    scale::{image::Content, image::Image as GlyphImage, Render, ScaleContext, Source, StrikeWith},
+    zeno::{Format, Vector},
+    FontRef,
+};
 use thread_local::ThreadLocal;
 
 use crate::{
@@ -51,10 +60,21 @@ pub struct Renderer {
 }
 
 struct Cache {
-    font_system: FontSystem,
-    swash: SwashCache,
+    fonts: FontContext,
+    layout: LayoutContext<Brush>,
+    scaler: ScaleContext,
+    glyphs: HashMap<GlyphKey, Option<GlyphImage>>,
     scaled: HashMap<ScaledKey, Arc<RgbaImage>>,
 }
+
+/// Text color, as straight-alpha RGBA. parley carries it through layout for each glyph run.
+type Brush = [u8; 4];
+
+/// (font data id, face index, glyph id, size bits, horizontal subpixel bin, variation coords)
+type GlyphKey = (u64, u32, u32, u32, u8, Vec<i16>);
+const GLYPH_CACHE_LIMIT: usize = 4096;
+/// Glyphs are rasterized at this many horizontal offsets within a pixel.
+const SUBPIXEL_BINS: f32 = 4.0;
 
 /// (source image address, crop x, y, w, h, output w, h)
 type ScaledKey = (usize, [u32; 6]);
@@ -103,11 +123,13 @@ impl Renderer {
     ) -> Result<Report> {
         let cache = self.caches.get_or(|| {
             RefCell::new(Cache {
-                font_system: FontSystem::new_with_locale_and_db(
-                    "en-US".into(),
-                    self.fonts.db.clone(),
-                ),
-                swash: SwashCache::new(),
+                fonts: FontContext {
+                    collection: self.fonts.collection.clone(),
+                    source_cache: SourceCache::default(),
+                },
+                layout: LayoutContext::new(),
+                scaler: ScaleContext::new(),
+                glyphs: HashMap::new(),
                 scaled: HashMap::new(),
             })
         });
@@ -216,13 +238,26 @@ impl Renderer {
                 text: render_str(text, cx.vars, &path)?,
                 family: self.family(&style, &path)?,
                 size: self.font_size(&style, cx.canvas_size),
-                color: style.color.unwrap_or(self.options.color),
+                color: style.color.unwrap_or(self.options.color).to_array(),
                 line_height: style.line_height.unwrap_or(self.options.line_height),
             });
         }
 
-        let fs = &mut cx.cache.font_system;
-        let mut layout = TextLayout::new(fs, &runs, 1.0, rect.width, t.wrap, t.align);
+        let fallback = self.fonts.families();
+        let mut shape = |scale: f32| {
+            let cache = &mut *cx.cache;
+            TextLayout::new(
+                &mut cache.fonts,
+                &mut cache.layout,
+                &runs,
+                fallback,
+                scale,
+                rect.width,
+                t.wrap,
+                t.align,
+            )
+        };
+        let mut layout = shape(1.0);
         let fits = |l: &TextLayout| l.width <= rect.width + 0.5 && l.height <= rect.height + 0.5;
         if !fits(&layout) && t.fit == Fit::Shrink {
             // Binary search the largest scale (down to min_size) at which the text fits
@@ -230,11 +265,11 @@ impl Renderer {
                 .min_size
                 .map_or(base_size * 0.25, |m| m.resolve(0.0, cx.canvas_size));
             let (mut lo, mut hi) = ((min_size / base_size).min(1.0), 1.0_f32);
-            layout = TextLayout::new(fs, &runs, lo, rect.width, t.wrap, t.align);
+            layout = shape(lo);
             if fits(&layout) {
                 for _ in 0..8 {
                     let mid = (lo + hi) / 2.0;
-                    let candidate = TextLayout::new(fs, &runs, mid, rect.width, t.wrap, t.align);
+                    let candidate = shape(mid);
                     if fits(&candidate) {
                         (lo, layout) = (mid, candidate);
                     } else {
@@ -260,22 +295,8 @@ impl Renderer {
             VAlign::Middle => (rect.height - layout.height) / 2.0,
             VAlign::Bottom => rect.height - layout.height,
         };
-        let (ox, oy) = (rect.x.round() as i64, (rect.y + offset).round() as i64);
-        let canvas = &mut *cx.canvas;
-        let default_color = to_cosmic(self.options.color);
-        layout.buffer.draw(
-            fs,
-            &mut cx.cache.swash,
-            default_color,
-            |x, y, w, h, color| {
-                let rgba = [color.r(), color.g(), color.b(), color.a()];
-                for dy in 0..h as i64 {
-                    for dx in 0..w as i64 {
-                        paint::blend_pixel(canvas, ox + x as i64 + dx, oy + y as i64 + dy, rgba);
-                    }
-                }
-            },
-        );
+        let origin = (rect.x.round(), (rect.y + offset).round());
+        draw_layout(cx.canvas, &mut *cx.cache, &layout.layout, origin);
         Ok(())
     }
 
@@ -407,67 +428,170 @@ struct Run<'a> {
     text: Cow<'a, str>,
     family: String,
     size: f32,
-    color: Color,
+    color: Brush,
     line_height: f32,
 }
 
 struct TextLayout {
-    buffer: Buffer,
+    layout: Layout<Brush>,
     width: f32,
     height: f32,
 }
 
 impl TextLayout {
+    /// Shapes `runs` at `scale` times their size and breaks them into lines `width` wide.
+    ///
+    /// Characters missing from a run's font are drawn with the first of `fallback` that has them.
+    #[allow(clippy::too_many_arguments)]
     fn new(
-        fs: &mut FontSystem,
+        fonts: &mut FontContext,
+        layout_cx: &mut LayoutContext<Brush>,
         runs: &[Run],
+        fallback: &[String],
         scale: f32,
         width: f32,
         wrap: Wrap,
         align: Align,
     ) -> Self {
-        let first = runs
-            .first()
-            .map_or((16.0, 1.25), |r| (r.size, r.line_height));
-        let mut buffer =
-            Buffer::new_empty(Metrics::new(first.0 * scale, first.0 * scale * first.1));
-        buffer.set_wrap(match wrap {
-            Wrap::Word => cosmic_text::Wrap::WordOrGlyph,
-            Wrap::Glyph => cosmic_text::Wrap::Glyph,
-            Wrap::None => cosmic_text::Wrap::None,
-        });
-        buffer.set_size(Some(width), None);
-        let spans = runs.iter().map(|r| {
-            let size = r.size * scale;
-            let attrs = Attrs::new()
-                .family(Family::Name(&r.family))
-                .metrics(Metrics::new(size, size * r.line_height))
-                .color(to_cosmic(r.color));
-            (r.text.as_ref(), attrs)
-        });
-        let align = match align {
-            Align::Left => cosmic_text::Align::Left,
-            Align::Center => cosmic_text::Align::Center,
-            Align::Right => cosmic_text::Align::Right,
-            Align::Justify => cosmic_text::Align::Justified,
-        };
-        buffer.set_rich_text(spans, &Attrs::new(), Shaping::Advanced, Some(align));
-        buffer.shape_until_scroll(fs, false);
-        let (mut w, mut h) = (0.0_f32, 0.0_f32);
-        for run in buffer.layout_runs() {
-            w = w.max(run.line_w);
-            h = h.max(run.line_top + run.line_height);
+        let text: String = runs.iter().map(|r| r.text.as_ref()).collect();
+        let mut builder = layout_cx.ranged_builder(fonts, &text, 1.0, true);
+        match wrap {
+            // Break between words; break inside a word only when it does not fit on a line
+            Wrap::Word => builder.push_default(StyleProperty::OverflowWrap(OverflowWrap::Anywhere)),
+            Wrap::Glyph => builder.push_default(StyleProperty::WordBreak(WordBreak::BreakAll)),
+            Wrap::None => builder.push_default(StyleProperty::TextWrapMode(TextWrapMode::NoWrap)),
         }
+        let mut start = 0;
+        for r in runs {
+            let range = start..start + r.text.len();
+            start = range.end;
+            let families = std::iter::once(&r.family)
+                .chain(fallback.iter().filter(|f| **f != r.family))
+                .map(|f| FontFamilyName::Named(Cow::Owned(f.clone())))
+                .collect::<Vec<_>>();
+            let style = [
+                StyleProperty::FontFamily(FontFamily::List(Cow::Owned(families))),
+                StyleProperty::FontSize(r.size * scale),
+                StyleProperty::LineHeight(LineHeight::FontSizeRelative(r.line_height)),
+                StyleProperty::Brush(r.color),
+            ];
+            for property in style {
+                builder.push(property, range.clone());
+            }
+        }
+        let mut layout = builder.build(&text);
+        // Alignment is applied while breaking lines, so it is set first
+        let alignment = match align {
+            Align::Left => Alignment::Left,
+            Align::Center => Alignment::Center,
+            Align::Right => Alignment::Right,
+            Align::Justify => Alignment::Justify,
+        };
+        layout.set_alignment(
+            alignment,
+            AlignmentOptions {
+                align_when_overflowing: true,
+                ..AlignmentOptions::default()
+            },
+        );
+        layout.break_all_lines(Some(width));
         Self {
-            buffer,
-            width: w,
-            height: h,
+            width: layout.width(),
+            height: layout.height(),
+            layout,
         }
     }
 }
 
-fn to_cosmic(c: Color) -> cosmic_text::Color {
-    cosmic_text::Color::rgba(c.r, c.g, c.b, c.a)
+/// Draws every glyph of `layout` with its top-left corner at `origin`.
+fn draw_layout(
+    canvas: &mut RgbaImage,
+    cache: &mut Cache,
+    layout: &Layout<Brush>,
+    origin: (f32, f32),
+) {
+    for line in layout.lines() {
+        for item in line.items() {
+            let PositionedLayoutItem::GlyphRun(glyph_run) = item else {
+                continue;
+            };
+            let run = glyph_run.run();
+            let font = run.font();
+            let Some(font_ref) = FontRef::from_index(font.data.data(), font.index as usize) else {
+                continue;
+            };
+            let coords: Vec<i16> = run
+                .normalized_coords()
+                .iter()
+                .map(|c| c.to_bits())
+                .collect();
+            let size = run.font_size();
+            let color = glyph_run.style().brush;
+            for glyph in glyph_run.positioned_glyphs() {
+                let x = origin.0 + glyph.x;
+                let y = (origin.1 + glyph.y).round();
+                let px = x.floor();
+                let bin = ((x - px) * SUBPIXEL_BINS).floor().min(SUBPIXEL_BINS - 1.0) as u8;
+                let key: GlyphKey = (
+                    font.data.id(),
+                    font.index,
+                    glyph.id,
+                    size.to_bits(),
+                    bin,
+                    coords.clone(),
+                );
+                if !cache.glyphs.contains_key(&key) {
+                    if cache.glyphs.len() >= GLYPH_CACHE_LIMIT {
+                        cache.glyphs.clear();
+                    }
+                    let mut scaler = cache
+                        .scaler
+                        .builder(font_ref)
+                        .size(size)
+                        .normalized_coords(&coords)
+                        .build();
+                    let image = Render::new(&[
+                        Source::ColorOutline(0),
+                        Source::ColorBitmap(StrikeWith::BestFit),
+                        Source::Outline,
+                    ])
+                    .format(Format::Alpha)
+                    .offset(Vector::new(f32::from(bin) / SUBPIXEL_BINS, 0.0))
+                    .render(&mut scaler, glyph.id as u16);
+                    cache.glyphs.insert(key.clone(), image);
+                }
+                if let Some(image) = &cache.glyphs[&key] {
+                    blit_glyph(canvas, image, px as i64, y as i64, color);
+                }
+            }
+        }
+    }
+}
+
+/// Blends a rasterized glyph whose origin (on the baseline) is at `(x, y)`.
+fn blit_glyph(canvas: &mut RgbaImage, image: &GlyphImage, x: i64, y: i64, color: Brush) {
+    let p = image.placement;
+    let (x0, y0) = (x + i64::from(p.left), y - i64::from(p.top));
+    let (w, h) = (p.width as usize, p.height as usize);
+    for row in 0..h {
+        for col in 0..w {
+            let i = row * w + col;
+            let rgba = match image.content {
+                Content::Mask => {
+                    let alpha = u16::from(image.data[i]) * u16::from(color[3]) / 255;
+                    [color[0], color[1], color[2], alpha as u8]
+                }
+                Content::Color => {
+                    let d = &image.data[i * 4..i * 4 + 4];
+                    [d[0], d[1], d[2], d[3]]
+                }
+                Content::SubpixelMask => continue,
+            };
+            if rgba[3] > 0 {
+                paint::blend_pixel(canvas, x0 + col as i64, y0 + row as i64, rgba);
+            }
+        }
+    }
 }
 
 fn render_str<'a>(s: &'a TemplateString, vars: &dyn Vars, path: &str) -> Result<Cow<'a, str>> {
@@ -500,4 +624,49 @@ fn fill_props(
         .iter()
         .map(|(k, v)| Ok((k.clone(), fill(v, vars, path)?)))
         .collect()
+}
+
+#[cfg(all(test, feature = "complex-scripts"))]
+mod tests {
+    use super::*;
+
+    /// The text of each line when `text` is laid out `width` px wide in Noto Sans Thai at 20px.
+    fn thai_lines(text: &str, width: f32) -> Vec<String> {
+        let mut fonts = Fonts::new();
+        let data = std::fs::read("fonts/noto-sans-thai-v25-thai-regular.ttf").unwrap();
+        fonts.add("thai", data).unwrap();
+        let mut font_cx = FontContext {
+            collection: fonts.collection.clone(),
+            source_cache: SourceCache::default(),
+        };
+        let run = Run {
+            text: text.into(),
+            family: fonts.family("thai").unwrap().to_string(),
+            size: 20.0,
+            color: [0, 0, 0, 255],
+            line_height: 1.25,
+        };
+        let layout = TextLayout::new(
+            &mut font_cx,
+            &mut LayoutContext::new(),
+            &[run],
+            fonts.families(),
+            1.0,
+            width,
+            Wrap::Word,
+            Align::Left,
+        );
+        layout
+            .layout
+            .lines()
+            .map(|line| text[line.text_range()].to_string())
+            .collect()
+    }
+
+    #[test]
+    fn thai_breaks_between_words() {
+        let lines = thai_lines("วันนี้อากาศดีมากเราจะไปเที่ยวทะเลกันที่จังหวัดชลบุรี", 120.0);
+        assert!(lines.len() > 2, "{lines:?}");
+        assert!(lines.iter().any(|l| l.contains("จังหวัด")), "{lines:?}");
+    }
 }

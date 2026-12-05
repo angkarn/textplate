@@ -1,6 +1,6 @@
 use std::{collections::HashMap, sync::Arc};
 
-use cosmic_text::fontdb;
+use parley::fontique::{Blob, Collection, CollectionOptions};
 
 use crate::{Error, Result};
 
@@ -8,11 +8,28 @@ use crate::{Error, Result};
 ///
 /// Every added font also takes part in fallback: characters missing from the
 /// chosen font (another script, emoji, ...) are drawn with another added font.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct Fonts {
-    pub(crate) db: fontdb::Database,
+    pub(crate) collection: Collection,
     aliases: HashMap<String, String>,
+    /// Family names in the order they were added, for fallback.
+    families: Vec<String>,
     default: Option<String>,
+}
+
+impl Default for Fonts {
+    fn default() -> Self {
+        Self {
+            // Only the fonts added here: never the fonts installed on the machine
+            collection: Collection::new(CollectionOptions {
+                shared: false,
+                system_fonts: false,
+            }),
+            aliases: HashMap::new(),
+            families: Vec::new(),
+            default: None,
+        }
+    }
 }
 
 impl Fonts {
@@ -23,16 +40,18 @@ impl Fonts {
     /// Adds a font file (TTF/OTF/TTC) under `alias`. The first font added is the default.
     pub fn add(&mut self, alias: impl Into<String>, data: impl Into<Vec<u8>>) -> Result<&mut Self> {
         let alias = alias.into();
-        let source = fontdb::Source::Binary(Arc::new(data.into()));
-        let ids = self.db.load_font_source(source);
-        let family = ids
+        let blob = Blob::new(Arc::new(data.into()));
+        let registered = self.collection.register_fonts(blob, None);
+        let family = registered
             .first()
-            .and_then(|id| self.db.face(*id))
-            .and_then(|face| face.families.first())
-            .map(|(name, _)| name.clone())
+            .and_then(|(id, _)| self.collection.family_name(*id))
+            .map(str::to_string)
             .ok_or_else(|| Error::InvalidFont(alias.clone()))?;
         if self.default.is_none() {
             self.default = Some(alias.clone());
+        }
+        if !self.families.contains(&family) {
+            self.families.push(family.clone());
         }
         self.aliases.insert(alias, family);
         Ok(self)
@@ -65,6 +84,11 @@ impl Fonts {
 
     pub fn is_empty(&self) -> bool {
         self.aliases.is_empty()
+    }
+
+    /// All family names, in the order their fonts were added.
+    pub(crate) fn families(&self) -> &[String] {
+        &self.families
     }
 }
 
