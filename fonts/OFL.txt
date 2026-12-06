@@ -20,6 +20,8 @@ noto-sans-sc-v37-chinese-simplified-regular.ttf (Noto Sans SC):
   (c) 2014-2021 Adobe (http://www.adobe.com/), with Reserved Font Name 'Source'.
 noto-sans-thai-v25-thai-regular.ttf (Noto Sans Thai):
   Copyright 2022 The Noto Project Authors (https://github.com/notofonts/thai)
+noto-sans-thai-variable.ttf (Noto Sans Thai, variable: wdth 62.5-100, wght 100-900):
+  Copyright 2022 The Noto Project Authors (https://github.com/notofonts/thai)
 NotoColorEmoji.ttf (Noto Color Emoji):
   Copyright 2022 Google Inc.
 poppins-v21-latin-regular.ttf (Poppins):

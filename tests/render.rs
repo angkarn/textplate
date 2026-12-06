@@ -325,3 +325,43 @@ fn arabic_paragraph_stays_inside_its_box() {
         }
     }
 }
+
+#[test]
+fn variable_font_renders_its_default_instance() {
+    // Noto Sans Thai variable (wdth, wght axes) has Regular as its default instance, so with no
+    // weight or width requested it must draw exactly like the static Regular
+    let draw = |file: &str| {
+        let mut fonts = Fonts::new();
+        fonts
+            .add("thai", std::fs::read(format!("fonts/{file}")).unwrap())
+            .unwrap();
+        assert_eq!(fonts.family("thai"), Some("Noto Sans Thai"));
+        let template = Template::from_json5(
+            r#"[{ type: "text", x: 10, y: 10, width: 380, height: 180, size: 28,
+                text: "สวัสดีครับ ภาษาไทย ฟอนต์แปรผัน 0123456789 Hello world" }]"#,
+        )
+        .unwrap();
+        let mut canvas = RgbaImage::from_pixel(400, 200, Rgba([255, 255, 255, 255]));
+        let report = Renderer::new(fonts)
+            .render(&template, &mut canvas, &(), &Assets::new())
+            .unwrap();
+        assert!(
+            report.overflows.is_empty(),
+            "{file}: {:?}",
+            report.overflows
+        );
+        canvas
+    };
+    let variable = draw("noto-sans-thai-variable.ttf");
+    let regular = draw("noto-sans-thai-v25-thai-regular.ttf");
+    assert!(
+        ink_bounds(&variable).is_some(),
+        "variable font drew nothing"
+    );
+    let differing = variable
+        .pixels()
+        .zip(regular.pixels())
+        .filter(|(a, b)| a != b)
+        .count();
+    assert_eq!(differing, 0, "pixels that differ from the static Regular");
+}
